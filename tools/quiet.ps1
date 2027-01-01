@@ -1,7 +1,7 @@
 # Developer helper: is the owner listening right now? Asks Windows' own volume meter for three seconds whether any sound comes out of the installed
 # copy (test copies are muted, they do not count). Says "silent" or "music is on". The processor time of its sound process is no sign: it works in
-# slices too small to be counted.
-param([int]$Seconds = 3)
+# slices too small to be counted. -Wait 60: comes back once it has been silent for that many seconds.
+param([int]$Seconds = 3, [int]$Wait = 0)
 Add-Type @"
 using System; using System.Collections.Generic; using System.Runtime.InteropServices;
 [ComImport, Guid("BCDE0395-E52F-467C-8E3D-C4579291692E")] class Devices { }
@@ -22,6 +22,10 @@ public static class Ears {
     return r; }
 }
 "@
-$own = @(Get-CimInstance Win32_Process -Filter "Name='msedgewebview2.exe'" -Property ProcessId, CommandLine | Where-Object { $_.CommandLine -match 'Afterglow' } | ForEach-Object { [int]$_.ProcessId })
-$top = 0; for ($i = 0; $i -lt $Seconds * 5 -and $top -eq 0; $i++) { foreach ($e in [Ears]::Hear().GetEnumerator()) { if ($own -contains $e.Key -and $e.Value -gt $top) { $top = $e.Value } }; Start-Sleep -Milliseconds 200 }
-if ($top -gt 0) { 'music is on'; exit 1 } else { 'silent' }
+function Sounds {
+  $own = @(Get-CimInstance Win32_Process -Filter "Name='msedgewebview2.exe'" -Property ProcessId, CommandLine | Where-Object { $_.CommandLine -match 'Afterglow' } | ForEach-Object { [int]$_.ProcessId })
+  for ($i = 0; $i -lt $Seconds * 5; $i++) { foreach ($e in [Ears]::Hear().GetEnumerator()) { if ($own -contains $e.Key -and $e.Value -gt 0) { return $true } }; Start-Sleep -Milliseconds 200 }
+  $false
+}
+for ($quiet = 0; $quiet -lt $Wait; $quiet += 10) { if (Sounds) { $quiet = -10 }; Start-Sleep ([math]::Max(1, 10 - $Seconds)) }
+if (Sounds) { 'music is on'; exit 1 } else { 'silent' }

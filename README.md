@@ -69,7 +69,7 @@ cp target/release/build/webview2-com-sys/*/out/x64/WebView2Loader.dll target/rel
 powershell -ExecutionPolicy Bypass -File tools/install.ps1            # -Remove takes it away, -Remove -Data also signs out
 ```
 
-Tests: `cargo +stable-x86_64-pc-windows-gnu test`. The scripts in `tools/` drive a muted test copy outside the screen; it uses your real
+Tests: `cargo +stable-x86_64-pc-windows-gnu test` and `node --test tools/extension.test.mjs`. The scripts in `tools/` drive a muted test copy outside the screen; it uses your real
 account, so what it plays ends up in your history.
 
 ## What it keeps

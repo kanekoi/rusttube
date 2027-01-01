@@ -21,6 +21,8 @@ const TRIM_AT_REST: f32 = 60.0;
 /// second, most of it only once: looked at ten times a second, it holds little more than it needs. Not a hard limit: with one the page had to
 /// fetch everything back again and again, at 65 % of the processor.
 const ROOM: (usize, usize, usize) = (25, 8, 5);
+/// The page at rest: its own clocks wake it about once a minute, and what it takes for that moment it would keep.
+const ROOM_AT_REST: usize = 8;
 
 #[link(name = "kernel32")]
 unsafe extern "system" { fn K32GetProcessMemoryInfo(p: HANDLE, to: *mut [usize; 12], len: u32) -> i32; }
@@ -259,8 +261,8 @@ impl Engine {
         }
         if due(&self.look) && self.diet.low {
             if !self.shown() { self.look_after(); }
-            let age = self.since.get().elapsed().as_secs();
-            self.look.set((age < 15 || !self.paused.get()).then(|| Instant::now() + Duration::from_millis(if age < 15 { 100 } else if age < 60 { 500 } else { 2000 })));
+            let wait = match self.since.get().elapsed().as_secs() { 0..15 => 100, _ if self.paused.get() => 5000, 15..60 => 500, _ => 2000 };
+            self.look.set(Some(Instant::now() + Duration::from_millis(wait)));
         }
         // read only now: most of what was due has just been put off until later
         [&self.rest, &self.trim, &self.look].into_iter().filter_map(Cell::get).min().map(|t| t.saturating_duration_since(Instant::now()))
@@ -300,7 +302,7 @@ impl Engine {
     fn look_after(&self) {
         if self.parts.borrow().0.is_none_or(|t| t.elapsed() > Duration::from_secs(5)) { self.find_parts(); }
         for p in &self.parts.borrow().1 {
-            let room = match p.kind { COREWEBVIEW2_PROCESS_KIND_RENDERER => ROOM.0, COREWEBVIEW2_PROCESS_KIND_BROWSER => ROOM.1, _ => ROOM.2 };
+            let room = match p.kind { COREWEBVIEW2_PROCESS_KIND_RENDERER if self.paused.get() && self.since.get().elapsed().as_secs() > 15 => ROOM_AT_REST, COREWEBVIEW2_PROCESS_KIND_RENDERER => ROOM.0, COREWEBVIEW2_PROCESS_KIND_BROWSER => ROOM.1, _ => ROOM.2 };
             if p.holds() > room { p.let_go(); }
         }
     }
