@@ -1,0 +1,59 @@
+/* The small round button: the mark alone, and beside it the answer after a click. */
+.to-rusttube {
+  box-sizing: border-box;
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  height: 32px;
+  padding: 0;
+  border: 0;
+  border-radius: 24px;
+  background: #1b1020;
+  color: #fff;
+  font: 500 12px/14px Roboto, Arial, sans-serif;
+  text-align: left;
+  cursor: pointer;
+}
+.to-rusttube[hidden] { display: none; }
+.to-rusttube:focus-visible { outline: 2px solid #ff8c82; outline-offset: 2px; }
+
+/* the app's icon: a lit record on a dark ground */
+.to-rusttube i {
+  flex: none;
+  width: 32px;
+  height: 32px;
+  border-radius: 50%;
+  background: radial-gradient(closest-side, #180e1c 17%, #ffd0a6 20%, #ff8c82 50%, #7a3b48 55%, #1b1020);
+}
+.to-rusttube:hover i { filter: brightness(1.15); }
+.to-rusttube span { max-width: 118px; padding: 0 10px 0 4px; }
+.to-rusttube[data-state=""] span { display: none; }
+
+/* over the thumbnails and their playing previews, under YouTube's top bar and menus */
+body > .to-rusttube {
+  position: fixed;
+  z-index: 2000;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, .5);
+}
+
+ytmusic-app .to-rusttube { margin: 0 8px; }
+
+/* beside YouTube's own buttons it is one of them */
+:is(ytd-watch-metadata, ytd-shorts) .to-rusttube { background: rgba(0, 0, 0, .05); color: #0f0f0f; }
+:is(ytd-watch-metadata, ytd-shorts) .to-rusttube:hover { background: rgba(0, 0, 0, .1); }
+html[dark] :is(ytd-watch-metadata, ytd-shorts) .to-rusttube { background: rgba(255, 255, 255, .1); color: #f1f1f1; }
+html[dark] :is(ytd-watch-metadata, ytd-shorts) .to-rusttube:hover { background: rgba(255, 255, 255, .2); }
+
+/* the watch page: always as wide as with its name, or only the mark */
+ytd-watch-metadata .to-rusttube { width: 168px; height: 40px; margin-right: 8px; padding-left: 10px; }
+ytd-watch-metadata .to-rusttube i { width: 24px; height: 24px; }
+ytd-watch-metadata .to-rusttube[data-state] span { display: block; max-width: none; padding: 0 6px 0 8px; }
+ytd-watch-metadata .to-rusttube:not([data-state="failed"]) span { font-size: 14px; white-space: nowrap; }
+ytd-watch-metadata .to-rusttube.small { width: 40px; padding-left: 8px; }
+ytd-watch-metadata .to-rusttube.small span { display: none; }
+
+/* the column beside a Short */
+ytd-shorts .to-rusttube { width: 48px; height: 48px; margin-bottom: 16px; padding-left: 8px; }
+
+/* version 1.0.0 cannot be told to leave a page that is still open: its buttons go out of sight instead */
+.rusttube { display: none !important; }

@@ -16,21 +16,29 @@ impl Song {
 }
 
 /// The app's end: hands over changes and never waits for Discord.
-pub struct Discord { to: Option<Sender<Option<Song>>>, last: Option<Song> }
+pub struct Discord { on: bool, to: Option<Sender<Option<Song>>>, last: Option<Song> }
 
 impl Discord {
     pub fn start(on: bool) -> Discord {
-        let to = (on && !APP.is_empty()).then(|| {
+        let mut d = Discord { on: false, to: None, last: None };
+        d.turn(on);
+        d
+    }
+
+    /// The switch on the settings page. Off also takes away what is shown now.
+    pub fn turn(&mut self, on: bool) {
+        if on && self.to.is_none() {
             let (to, from) = channel();
             std::thread::spawn(move || run(from));
-            to
-        });
-        Discord { to, last: None }
+            self.to = Some(to);
+        }
+        if !on { self.show(None); }
+        self.on = on;
     }
 
     /// What plays now; None while it is paused, like Spotify does it.
     pub fn show(&mut self, song: Option<Song>) {
-        let Some(to) = &self.to else { return };
+        let Some(to) = self.to.as_ref().filter(|_| self.on) else { return };
         if match (&song, &self.last) { (Some(a), Some(b)) => a.same(b), (None, None) => true, _ => false } { return }
         self.last = song.clone();
         let _ = to.send(song);
@@ -74,7 +82,7 @@ impl<S: Read + Write> Talk<S> {
     fn greet(&mut self) -> Result<()> { self.ask(0, &json!({"v": 1, "client_id": APP})) }
     fn ping(&mut self) -> Result<()> { self.ask(3, &json!({})) }
     fn set(&mut self, song: Option<&Song>) -> Result<()> {
-        self.ask(1, &json!({"cmd": "SET_ACTIVITY", "nonce": "afterglow", "args": {"pid": std::process::id(), "activity": song.map(activity)}}))
+        self.ask(1, &json!({"cmd": "SET_ACTIVITY", "nonce": "rusttube", "args": {"pid": std::process::id(), "activity": song.map(activity)}}))
     }
 
     /// Sends one message and takes in its answer.
@@ -177,7 +185,7 @@ mod tests {
     #[test]
     fn only_real_changes_are_told() {
         let (to, from) = channel();
-        let mut d = Discord { to: Some(to), last: None };
+        let mut d = Discord { on: true, to: Some(to), last: None };
         let mut tell = |s: Option<Song>| { d.show(s); from.try_iter().count() };
         assert_eq!(tell(None), 0, "nothing plays, nothing was shown");
         assert_eq!(tell(Some(song())), 1);

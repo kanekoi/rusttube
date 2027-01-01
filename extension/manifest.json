@@ -1,0 +1,15 @@
+{
+  "manifest_version": 3,
+  "name": "Send to RustTube",
+  "version": "1.0.2",
+  "description": "Sends the song you see on YouTube or YouTube Music to the RustTube player on this PC.",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAtsXfVIPjTBe4kSClvTVohYJW3FrUCht/rxZiV+TjZLQr+qQhXbq1xA3ljhMv23P5h6c6rja+rBcKH27e8MpCLz+c3a/POX9kriOSfPqV1x7eIdwRRoOwRAt8oT5TBrxaLyqK24kW8kK6lIK/h2lrTx8gzD0WPGuUMJBi6f/22wlPOJ3Zn5Be4+xdbf5hTXQfxcIwcUvUt8I3xbsAmSq+C2WxQRz7DnmjRvH1ijWuzjJkkd68VbHFzcl4oqCd9dC2M+IKMsBqzhv2C3mFUbKK5zhaxem1QBOjNok+QQObLA2FKmbeU8fnwnq2DuqmVOPmgQlPusQqXNMi8bLCWmugZQIDAQAB",
+  "icons": { "16": "icon16.png", "32": "icon32.png", "48": "icon48.png", "128": "icon128.png" },
+  "permissions": ["nativeMessaging", "contextMenus", "scripting"],
+  "host_permissions": ["https://www.youtube.com/*", "https://music.youtube.com/*"],
+  "background": { "service_worker": "background.js" },
+  "action": { "default_title": "Send to RustTube" },
+  "content_scripts": [
+    { "matches": ["https://www.youtube.com/*", "https://music.youtube.com/*"], "js": ["content.js"], "css": ["content.css"] }
+  ]
+}

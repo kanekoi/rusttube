@@ -46,15 +46,38 @@ pub fn mix(a: f32, b: f32, t: f32) -> f32 { a + (b - a) * t }
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct C(pub f32, pub f32, pub f32, pub f32);
 
+/// What is written and drawn on the window's own ground: white, or what the theme that is on writes with.
 pub const WHITE: C = C(1.0, 1.0, 1.0, 1.0);
+/// What is written on the accent colour: nearly black, or white if that colour is dark.
+pub const COAL: C = C(0.0501, 0.04, 0.06, 1.0);
+/// White in every theme: on pictures and on dark things.
+pub const SNOW: C = C(1.0, 1.0, 0.999, 1.0);
 pub const BLACK: C = C(0.0, 0.0, 0.0, 1.0);
+
+thread_local!(static ROLES: std::cell::Cell<(C, C)> = const { std::cell::Cell::new((WHITE, COAL)) });
+/// What `WHITE` and `COAL` stand for from now on.
+pub fn wear(ink: C, on_accent: C) { ROLES.set((ink, on_accent)); }
 
 impl C {
     /// The same colour at `a` times its opacity.
     pub fn a(self, a: f32) -> C { C(self.0, self.1, self.2, self.3 * a) }
-    pub fn mix(self, o: C, t: f32) -> C { C(mix(self.0, o.0, t), mix(self.1, o.1, t), mix(self.2, o.2, t), mix(self.3, o.3, t)) }
+    fn real(self) -> C {
+        let is = |c: C| (self.0, self.1, self.2) == (c.0, c.1, c.2);
+        let (ink, on) = ROLES.get();
+        let c = if is(WHITE) { ink } else if is(COAL) { on } else { return self };
+        C(c.0, c.1, c.2, self.3)
+    }
+    /// How bright it looks, 0 to 1.
+    pub fn shine(self) -> f32 {
+        let ch = |v: f32| if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) };
+        0.2126 * ch(self.0) + 0.7152 * ch(self.1) + 0.0722 * ch(self.2)
+    }
+    /// What can be read on it.
+    pub fn on_it(self) -> C { if self.shine() > 0.25 { C(0.05, 0.04, 0.06, 1.0) } else { SNOW } }
+    pub fn mix(self, o: C, t: f32) -> C { let (s, o) = (self.real(), o.real()); s.blend(o, t) }
+    fn blend(self, o: C, t: f32) -> C { C(mix(self.0, o.0, t), mix(self.1, o.1, t), mix(self.2, o.2, t), mix(self.3, o.3, t)) }
     fn d2d(self) -> D2D1_COLOR_F { D2D1_COLOR_F { r: self.0, g: self.1, b: self.2, a: self.3 } }
-    fn key(self) -> u32 { [self.0, self.1, self.2, self.3].iter().fold(0, |k, v| k << 8 | (v.clamp(0.0, 1.0) * 255.0) as u32) }
+    pub fn key(self) -> u32 { [self.0, self.1, self.2, self.3].iter().fold(0, |k, v| k << 8 | (v.clamp(0.0, 1.0) * 255.0) as u32) }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -84,12 +107,15 @@ struct Laid { layout: IDWriteTextLayout, w: f32, h: f32, seen: u64 }
 struct Dev {
     d3d: ID3D11Device,
     dc: ID2D1DeviceContext,
-    swap: IDXGISwapChain1,
+    /// None only while the device is being made anew.
+    swap: Option<IDXGISwapChain1>,
     brush: ID2D1SolidColorBrush,
     noise: ID2D1BitmapBrush1,
     mask: ID2D1Bitmap1,
     stops: HashMap<(u32, u32), ID2D1GradientStopCollection>,
     target: Option<ID2D1Bitmap1>,
+    /// The soft background, put together very small.
+    soft: Option<ID2D1Bitmap1>,
 }
 
 pub struct Gfx {
@@ -102,6 +128,8 @@ pub struct Gfx {
     layouts: HashMap<u64, Laid>,
     icons: HashMap<usize, ID2D1PathGeometry1>,
     pub scale: f32,
+    /// The listener's own choice on top of the screen's scale.
+    pub zoom: f32,
     pub w: f32,
     pub h: f32,
     frame: u64,
@@ -175,7 +203,7 @@ impl Dev {
                 [v; 4]
             }).collect();
             let mask = bitmap(&dc, MASK as u32, MASK as u32, &soft)?;
-            Ok(Dev { d3d, dc, swap, brush, noise, mask, stops: HashMap::new(), target: None })
+            Ok(Dev { d3d, dc, swap: Some(swap), brush, noise, mask, stops: HashMap::new(), target: None, soft: None })
         }
     }
 }
@@ -194,7 +222,7 @@ impl Gfx {
             let dev = Dev::new(&factory, hwnd)?;
             let mut g = Gfx {
                 hwnd, factory, dw, fonts, dev, formats: HashMap::new(), layouts: HashMap::new(), icons: HashMap::new(),
-                scale: 1.0, w: 0.0, h: 0.0, frame: 0, clips: 0,
+                scale: 1.0, zoom: 1.0, w: 0.0, h: 0.0, frame: 0, clips: 0,
             };
             g.resize()?;
             Ok(g)
@@ -207,12 +235,13 @@ impl Gfx {
             let mut rc = RECT::default();
             windows::Win32::UI::WindowsAndMessaging::GetClientRect(self.hwnd, &mut rc)?;
             let (pw, ph) = (rc.right.max(1) as u32, rc.bottom.max(1) as u32);
-            self.scale = GetDpiForWindow(self.hwnd).max(96) as f32 / 96.0;
+            self.scale = GetDpiForWindow(self.hwnd).max(96) as f32 / 96.0 * self.zoom;
             (self.w, self.h) = (pw as f32 / self.scale, ph as f32 / self.scale);
             self.dev.dc.SetTarget(None);
-            self.dev.target = None;
-            self.dev.swap.ResizeBuffers(0, pw, ph, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG(0))?;
-            let surface: IDXGISurface = self.dev.swap.GetBuffer(0)?;
+            (self.dev.target, self.dev.soft) = (None, None);
+            let Some(swap) = &self.dev.swap else { return Ok(()) };
+            swap.ResizeBuffers(0, pw, ph, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG(0))?;
+            let surface: IDXGISurface = swap.GetBuffer(0)?;
             let dpi = 96.0 * self.scale;
             let props = D2D1_BITMAP_PROPERTIES1 {
                 pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_IGNORE },
@@ -236,19 +265,34 @@ impl Gfx {
         unsafe {
             debug_assert_eq!(self.clips, 0, "unbalanced clip");
             let mut done = self.dev.dc.EndDraw(None, None);
-            if let (Some(path), Ok(())) = (shot, &done) { self.save(path)?; }
-            if done.is_ok() { done = self.dev.swap.Present(wait as u32, DXGI_PRESENT(0)).ok(); }
+            if let (Some(path), Ok(())) = (shot, &done) { let _ = self.save(path); }
+            if done.is_ok() { done = self.dev.swap.as_ref().map_or(Err(E_POINTER.into()), |s| s.Present(wait as u32, DXGI_PRESENT(0)).ok()); }
             if self.frame % 120 == 0 {
                 let old = self.frame - 120;
                 self.layouts.retain(|_, l| l.seen > old);
             }
-            if let Err(e) = done {
-                self.dev = Dev::new(&self.factory, self.hwnd)?;
-                self.resize()?;
-                return Err(e);
-            }
-            Ok(())
+            if done.is_err() { self.let_go(); }
+            done
         }
+    }
+
+    /// True when there is something to draw on. After the graphics driver was reset this makes everything anew; call it again a
+    /// moment later if that fails.
+    pub fn ready(&mut self) -> bool { self.dev.swap.is_some() || self.rebuild().is_ok() }
+
+    /// The device is lost. Windows allows one swap chain of this kind per window, so the old one has to be gone completely, and not only
+    /// unused, before there can be a new one.
+    fn let_go(&mut self) {
+        unsafe {
+            self.dev.dc.SetTarget(None);
+            (self.dev.target, self.dev.soft, self.dev.swap) = (None, None, None);
+            if let Ok(c) = self.dev.d3d.GetImmediateContext() { c.ClearState(); c.Flush(); }
+        }
+    }
+
+    fn rebuild(&mut self) -> Result<()> {
+        self.dev = Dev::new(&self.factory, self.hwnd)?;
+        self.resize().inspect_err(|_| self.dev.swap = None)
     }
 
     /// Writes the current frame as a PNG (developer pictures and tests).
@@ -287,7 +331,7 @@ impl Gfx {
     // ---------- shapes ----------
 
     fn ink(&self, c: C) -> &ID2D1SolidColorBrush {
-        unsafe { self.dev.brush.SetColor(&c.d2d()) };
+        unsafe { self.dev.brush.SetColor(&c.real().d2d()) };
         &self.dev.brush
     }
 
@@ -304,6 +348,7 @@ impl Gfx {
     }
 
     fn ramp(&mut self, a: C, b: C, from: (f32, f32), to: (f32, f32)) -> Option<ID2D1LinearGradientBrush> {
+        let (a, b) = (a.real(), b.real());
         let dc = &self.dev.dc;
         if self.dev.stops.len() > 400 { self.dev.stops.clear(); }
         let stops = match self.dev.stops.entry((a.key(), b.key())) {
@@ -333,6 +378,8 @@ impl Gfx {
 
     /// A soft shadow (or, with a bright colour, a glow) of a rounded box.
     pub fn shadow(&self, r: R, blur: f32, c: C) {
+        // on a light ground a shadow as dark as on a dark one would be a smudge
+        let c = if (c.0, c.1, c.2) == (0.0, 0.0, 0.0) && WHITE.real().shine() < 0.5 { c.a(0.32) } else { c };
         if c.3 <= 0.002 { return }
         let k = (blur / MASK_SIGMA / 2.0).min((r.w.min(r.h) / (MASK as f32 - 2.0 * MASK_IN)).max(0.05));
         let (m, half) = (MASK_IN * k, MASK as f32 / 2.0);
@@ -393,9 +440,13 @@ impl Gfx {
     }
 
     /// A tiny picture stretched far beyond its size: the cheap way to a very soft blur.
-    pub fn wash(&self, x: &Tex, r: R, alpha: f32) {
-        if alpha <= 0.002 { return }
-        unsafe { self.dev.dc.DrawBitmap(&x.bmp, Some(&r.d2d()), alpha, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, None, None) }
+    pub fn wash(&self, x: &Tex, r: R, alpha: f32) { self.stretch(x, r, alpha, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC) }
+
+    /// The light around a cover. Many of them are drawn in every frame while a page scrolls, and nobody sees a finer filter in them.
+    pub fn glow(&self, x: &Tex, r: R, alpha: f32) { self.stretch(x, r, alpha, D2D1_INTERPOLATION_MODE_LINEAR) }
+
+    fn stretch(&self, x: &Tex, r: R, alpha: f32, how: D2D1_INTERPOLATION_MODE) {
+        if alpha > 0.002 { unsafe { self.dev.dc.DrawBitmap(&x.bmp, Some(&r.d2d()), alpha, how, None, None) } }
     }
 
     /// The same, turned by `deg` about the middle of `r`.
@@ -403,6 +454,35 @@ impl Gfx {
         unsafe { self.dev.dc.SetTransform(&Matrix3x2::rotation_around(deg, Vector2 { X: r.cx(), Y: r.cy() })) };
         self.wash(x, r, alpha);
         unsafe { self.dev.dc.SetTransform(&Matrix3x2::identity()) };
+    }
+
+    /// Something as large as the window and very soft is put together at an eighth of its size, and only when it changes: drawn in full, its
+    /// layers kept the graphics card half busy. Not inside a clip. Sixteen bits a colour, because stretching would show the steps of eight.
+    pub fn make_soft(&mut self, draw: impl FnOnce(&mut Gfx)) -> Result<()> {
+        unsafe {
+            let px = |v: f32| ((v * self.scale / 8.0).ceil() as u32).max(2);
+            let (w, h) = (px(self.w), px(self.h));
+            if self.dev.soft.is_none() {
+                let props = D2D1_BITMAP_PROPERTIES1 {
+                    pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_R16G16B16A16_FLOAT, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
+                    dpiX: 96.0, dpiY: 96.0, bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET, ..Default::default()
+                };
+                self.dev.soft = Some(self.dev.dc.CreateBitmap(D2D_SIZE_U { width: w, height: h }, None, 0, &props)?);
+            }
+            if let Some(b) = &self.dev.soft { self.dev.dc.SetTarget(b); }
+            self.dev.dc.SetDpi(96.0 * w as f32 / self.w, 96.0 * h as f32 / self.h);
+            draw(self);
+            if let Some(b) = &self.dev.target { self.dev.dc.SetTarget(b); }
+            self.dev.dc.SetDpi(96.0 * self.scale, 96.0 * self.scale);
+            Ok(())
+        }
+    }
+
+    pub fn has_soft(&self) -> bool { self.dev.soft.is_some() }
+
+    /// What `make_soft` made, over the whole window and whatever is there already.
+    pub fn soft(&self, alpha: f32) {
+        if let Some(b) = &self.dev.soft { unsafe { self.dev.dc.DrawBitmap(b, Some(&R::new(0.0, 0.0, self.w, self.h).d2d()), alpha, D2D1_INTERPOLATION_MODE_LINEAR, None, None) } }
     }
 
     // ---------- text ----------

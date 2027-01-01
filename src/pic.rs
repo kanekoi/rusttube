@@ -1,6 +1,6 @@
 //! Cover pictures: fetched and decoded on worker threads, kept on disk, and turned into the colours the window glows with.
 use crate::{gfx::*, http::Http};
-use std::{collections::HashMap, fs, path::PathBuf, rc::Rc, sync::{Arc, Condvar, Mutex, mpsc}};
+use std::{cell::OnceCell, collections::HashMap, fs, path::PathBuf, rc::Rc, sync::{Arc, Condvar, Mutex, mpsc}, time::Instant};
 use windows::{
     Win32::{
         Foundation::{HWND, LPARAM, WPARAM},
@@ -16,9 +16,14 @@ pub struct Look { pub accent: C, pub deep: C }
 
 pub const PLAIN: Look = Look { accent: C(0.95, 0.80, 0.66, 1.0), deep: C(0.13, 0.11, 0.14, 1.0) };
 
-pub struct Pic { pub full: Tex, pub glow: Tex, pub wash: Tex, pub look: Look, born: f64 }
+pub struct Pic { pub full: Tex, pub look: Look, born: f64, soft: [(Pixels, OnceCell<Option<Tex>>); 2] }
 
 impl Pic {
+    /// The light it throws, and the window's background made from it. Few covers ever need them: only those take up room for them.
+    pub fn glow(&self, g: &Gfx) -> Option<&Tex> { self.soft(0, g) }
+    pub fn wash(&self, g: &Gfx) -> Option<&Tex> { self.soft(1, g) }
+    fn soft(&self, i: usize, g: &Gfx) -> Option<&Tex> { let (p, tex) = &self.soft[i]; tex.get_or_init(|| g.tex(p.w, p.h, &p.px).ok()).as_ref() }
+
     /// 0 to 1 over the first moments after it arrived, so covers fade in instead of popping.
     pub fn fade(&self, ui: &mut crate::ui::Ui) -> f32 {
         let a = ((ui.time - self.born) / 0.28).clamp(0.0, 1.0) as f32;
@@ -31,22 +36,45 @@ struct Pixels { w: u32, h: u32, px: Vec<u8> }
 struct Done { key: (String, u32), out: Option<(Pixels, Pixels, Pixels, Look)> }
 type Jobs = Arc<(Mutex<Vec<(String, u32)>>, Condvar)>;
 
-enum Slot { Waiting, Ready(Rc<Pic>), Failed }
+enum Slot { Waiting, Ready(Rc<Pic>), Failed(Instant) }
+
+impl Slot {
+    /// What it really takes: the graphics card rounds every picture up, small ones most.
+    fn bytes(&self) -> usize { if let Slot::Ready(p) = self { (p.full.w * p.full.h * 5.2) as usize + (64 << 10) } else { 0 } }
+}
 
 pub struct Pics { map: HashMap<(String, u32), (Slot, f64)>, jobs: Jobs, done: mpsc::Receiver<Done> }
 
-/// The sizes asked for: few enough that the same cover is not fetched again for every slightly different box.
-const SIZES: [u32; 5] = [96, 200, 340, 640, 1080];
-const KEEP: usize = 260;
+/// The sizes asked for: few enough that the same cover is not fetched again for every slightly different box, and close enough together that none
+/// takes much more memory than what is seen of it.
+const SIZES: [u32; 10] = [72, 96, 128, 170, 226, 300, 400, 530, 700, 1080];
+/// How much is kept on the graphics card: a window full and what was seen just before. On a laptop that is ordinary memory, and it counts as the
+/// app's own. What went comes back from the disk.
+const ROOM: usize = 12 << 20;
 
+/// Still under the app's first name: it holds the sign-in, and there is nothing to gain from moving that.
 pub fn data_dir() -> PathBuf {
     std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir).join("Afterglow")
+}
+
+/// Writes one of the app's small files. A crash or a full disk in the middle leaves the old one as it was.
+pub fn keep(name: &str, v: &serde_json::Value) -> bool { write(&data_dir().join(name), v.to_string().as_bytes()) }
+
+fn write(file: &std::path::Path, bytes: &[u8]) -> bool {
+    let new = file.with_extension("new");
+    if let Some(dir) = file.parent() { let _ = fs::create_dir_all(dir); }
+    let done = fs::write(&new, bytes).and_then(|()| fs::rename(&new, file)).is_ok();
+    if !done { let _ = fs::remove_file(new); }
+    done
 }
 
 /// The same picture at about `px` pixels: Google's picture addresses carry the size at the end.
 pub fn sized(url: &str, px: u32) -> String {
     if url.contains("googleusercontent.com") || url.contains("ggpht.com") {
-        let cut = url.rfind('=').unwrap_or(url.len());
+        let cut = url.rfind('=').filter(|i| url[i + 1..].starts_with(['w', 's', 'h'])).unwrap_or(url.len());
+        // an artist's picture is wide: cut to a square it would lose half a face
+        let side = |k: char| url[cut..].split(['=', '-']).find_map(|p| p.strip_prefix(k)?.parse::<u32>().ok());
+        if let (Some(w), Some(h)) = (side('w'), side('h')) && h > 0 && w * 2 > h * 3 { return format!("{}=w{}-h{px}-p-l90-rj", &url[..cut], px * w / h) }
         return format!("{}=w{px}-h{px}-l90-rj", &url[..cut]);
     }
     url.to_string()
@@ -82,8 +110,10 @@ impl Pics {
     pub fn get(&mut self, ui: &crate::ui::Ui, url: &str, side: f32) -> Option<Rc<Pic>> {
         if url.is_empty() { return None }
         let want = (side * ui.g.scale) as u32;
-        let size = SIZES.into_iter().find(|s| *s + 12 >= want).unwrap_or(1080);
+        let size = SIZES.into_iter().find(|s| *s * 26 / 25 >= want).unwrap_or(1080);
         let key = (url.to_string(), size);
+        // a picture that did not come is asked for again after a while: the connection may have been gone for a moment
+        if matches!(self.map.get(&key), Some((Slot::Failed(at), _)) if at.elapsed().as_secs() > 20) { self.map.remove(&key); }
         let slot = self.map.entry(key).or_insert_with_key(|k| {
             self.jobs.0.lock().unwrap().push(k.clone());
             self.jobs.1.notify_one();
@@ -99,18 +129,23 @@ impl Pics {
     pub fn pump(&mut self, ui: &crate::ui::Ui) -> bool {
         let mut new = false;
         while let Ok(d) = self.done.try_recv() {
+            // the same cover in another size only gets sharper: fading it in would look like a blink
+            let sharper = SIZES.iter().any(|s| matches!(self.map.get(&(d.key.0.clone(), *s)), Some((Slot::Ready(_), _))));
             let slot = d.out.and_then(|(f, g, w, look)| {
-                let tex = |p: &Pixels| ui.g.tex(p.w, p.h, &p.px).ok();
-                Some(Slot::Ready(Rc::new(Pic { full: tex(&f)?, glow: tex(&g)?, wash: tex(&w)?, look, born: ui.time })))
-            }).unwrap_or(Slot::Failed);
+                Some(Slot::Ready(Rc::new(Pic { full: ui.g.tex(f.w, f.h, &f.px).ok()?, look, born: if ui.time < 1.0 || sharper { -1.0 } else { ui.time }, soft: [g, w].map(|p| (p, OnceCell::new())) }))) // at the start they are simply there
+            }).unwrap_or_else(|| Slot::Failed(Instant::now()));
             self.map.insert(d.key, (slot, ui.time));
             new = true;
         }
-        if self.map.len() > KEEP {
-            let mut ages: Vec<f64> = self.map.values().map(|v| v.1).collect();
-            ages.sort_by(f64::total_cmp);
-            let cut = ages[self.map.len() - KEEP * 3 / 4];
-            self.map.retain(|_, v| v.1 >= cut || matches!(v.0, Slot::Waiting));
+        let mut total: usize = self.map.values().map(|v| v.0.bytes()).sum();
+        if total > ROOM {
+            let mut old: Vec<_> = self.map.iter().filter(|(_, v)| v.0.bytes() > 0 && v.1 < ui.time - 1.0).map(|(k, v)| (v.1, v.0.bytes(), k.clone())).collect();
+            old.sort_by(|a, b| a.0.total_cmp(&b.0));
+            for (_, bytes, key) in old {
+                if total <= ROOM * 3 / 4 { break }
+                self.map.remove(&key);
+                total -= bytes;
+            }
         }
         new
     }
@@ -128,8 +163,7 @@ fn load(http: &Http, url: &str, size: u32) -> Option<(Pixels, Pixels, Pixels, Lo
     let (status, bytes) = http.get(url, 12 << 20).ok()?;
     if status != 200 { return None }
     let p = decode(&bytes, size)?;
-    let _ = fs::create_dir_all(&dir);
-    let _ = fs::write(&file, &bytes);
+    write(&file, &bytes);
     Some(finish(if video { trim(p) } else { p }))
 }
 

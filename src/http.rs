@@ -15,7 +15,7 @@ pub struct Http(H);
 impl Http {
     pub fn new() -> Result<Http> {
         unsafe {
-            let s = handle(WinHttpOpen(w!("Afterglow/0.1"), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, None, None, 0))?;
+            let s = handle(WinHttpOpen(w!("RustTube/0.1"), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, None, None, 0))?;
             WinHttpSetTimeouts(s.0, 8_000, 8_000, 8_000, 15_000)?;
             Ok(Http(s))
         }

@@ -37,7 +37,7 @@ impl Spring {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Key { Left, Right, Up, Down, Home, End, Back, Del, Enter, Esc, Tab, Space, PageUp, PageDown, Char(char), /** A character typed, in order with the other keys. */ Type(char) }
+pub enum Key { Left, Right, Up, Down, Home, End, Back, Del, Enter, Esc, Tab, Space, PageUp, PageDown, Again, Char(char), /** A character typed, in order with the other keys. */ Type(char) }
 
 #[derive(Clone, Copy, Debug)]
 pub struct Press { pub key: Key, pub ctrl: bool, pub shift: bool, pub alt: bool }
@@ -58,19 +58,28 @@ pub struct Ui {
     pub pressed: bool,
     pub released: bool,
     pub right: bool,
+    /// Where the button went down.
+    pub press: (f32, f32),
     pub wheel: (f32, f32),
     /// The wheel moved in fine steps (a touchpad): follow it exactly instead of easing.
     pub fine: bool,
     pub keys: Vec<Press>,
+    /// Shift is held.
+    pub shift: bool,
     pub focus: Id,
     /// Who had the focus before this press took it away.
     pub had: Id,
     pub cursor: Cursor,
     pub dt: f32,
     pub time: f64,
+    /// Seconds since the start by a real clock, for what repeats: `time` stands still while nothing is drawn.
+    pub clock: f64,
+    born: std::time::Instant,
     /// Something is still moving: draw another frame.
     pub moving: bool,
     pub calm: bool,
+    /// How much of the scroll bars is to be seen: they fade with what they belong to.
+    pub veil: f32,
     /// Seconds until a slow animation wants its next frame; the window sleeps until then.
     pub wake: f32,
     hot: Id,
@@ -87,8 +96,8 @@ pub struct Ui {
 impl Ui {
     pub fn new(g: Gfx) -> Ui {
         Ui {
-            g, mouse: (-1.0, -1.0), down: false, pressed: false, released: false, right: false, wheel: (0.0, 0.0), fine: false,
-            keys: vec![], focus: 0, had: 0, cursor: Cursor::Arrow, dt: 0.0, time: 0.0, moving: false, calm: false, wake: f32::INFINITY,
+            g, mouse: (-1.0, -1.0), down: false, pressed: false, released: false, right: false, press: (0.0, 0.0), wheel: (0.0, 0.0), fine: false,
+            keys: vec![], shift: false, focus: 0, had: 0, cursor: Cursor::Arrow, dt: 0.0, time: 0.0, clock: 0.0, born: std::time::Instant::now(), moving: false, calm: false, veil: 1.0, wake: f32::INFINITY,
             hot: 0, next_hot: 0, active: 0, wheel_to: [0; 2], next_wheel: [0; 2], springs: HashMap::new(), scrolls: HashMap::new(), clips: vec![], frame: 0,
         }
     }
@@ -97,12 +106,13 @@ impl Ui {
         self.frame += 1;
         self.dt = dt;
         self.time += dt as f64;
+        self.clock = self.born.elapsed().as_secs_f64();
         self.moving = false;
         self.wake = f32::INFINITY;
         self.cursor = Cursor::Arrow;
         self.next_hot = 0;
         self.next_wheel = [0; 2];
-        if self.pressed { self.active = self.hot; self.had = std::mem::take(&mut self.focus); }
+        if self.pressed { (self.active, self.press) = (self.hot, self.mouse); self.had = std::mem::take(&mut self.focus); }
         for (k, amount) in [(0, self.wheel.1), (1, self.wheel.0)] {
             if amount == 0.0 { continue }
             if let Some(s) = self.scrolls.get_mut(&self.wheel_to[k]) {
@@ -134,6 +144,12 @@ impl Ui {
         if !self.calm { self.wake = self.wake.min(s); }
     }
 
+    /// The same for what has to happen at a certain time even if animations are switched off.
+    pub fn wake_in(&mut self, s: f32) { self.wake = self.wake.min(s.max(0.001)); }
+
+    /// Whether this is what the mouse is on.
+    pub fn hot(&self, i: Id) -> bool { self.hot == i }
+
     /// Nothing clickable under the mouse, so the window may be dragged from here.
     pub fn idle_spot(&self) -> bool { self.hot == 0 }
 
@@ -164,6 +180,15 @@ impl Ui {
     /// The value on its way to `to`. The first time it is asked for it starts there.
     pub fn ease(&mut self, i: Id, to: f32, response: f32) -> f32 { self.spring(i, to, response, 1.0) }
 
+    /// The same for colours that drift: 30 steps a second are enough for them, at half the work.
+    pub fn drift(&mut self, i: Id, to: f32, response: f32) -> f32 {
+        let moving = std::mem::take(&mut self.moving);
+        let x = self.ease(i, to, response);
+        if self.moving { self.later(1.0 / 30.0); }
+        self.moving = moving;
+        x
+    }
+
     pub fn spring(&mut self, i: Id, to: f32, response: f32, damping: f32) -> f32 {
         let (dt, frame, calm) = (self.dt, self.frame, self.calm);
         let (s, seen) = self.springs.entry(i).or_insert((Spring::at(to), frame));
@@ -185,6 +210,12 @@ impl Ui {
         if over { self.cursor = Cursor::Hand; }
         let hit = Hit { over, held, click: self.released && self.active == i, menu: false, h: self.ease(id((i, "h")), over as u8 as f32, 0.18), p: self.ease(id((i, "p")), held as u8 as f32, 0.2) };
         (hit, held.then(|| ((self.mouse.0 - r.x) / r.w).clamp(0.0, 1.0)))
+    }
+
+    /// The same standing up: 0 at the bottom, 1 at the top.
+    pub fn drag_up(&mut self, i: Id, r: R) -> (Hit, Option<f32>) {
+        let (hit, at) = self.drag(i, r);
+        (hit, at.map(|_| ((r.b() - self.mouse.1) / r.h).clamp(0.0, 1.0)))
     }
 
     // ---------- scrolling ----------
@@ -212,8 +243,9 @@ impl Ui {
         let Some(s) = self.scrolls.get(&i) else { return };
         if s.sideways || s.max <= 0.0 { return }
         let (v, max, at) = (s.view, s.max, s.pos.x);
-        let long = (v.h * v.h / (v.h + max)).max(36.0);
-        let track = R::new(v.r() - 12.0, v.y + 4.0, 12.0, v.h - 8.0);
+        let long = (v.h * v.h / (v.h + max)).max(36.0).min(v.h - 9.0); // there is always a little way left to drag
+        let right = v.r().min(self.g.w - 8.0); // at the window's own edge the last few pixels resize it
+        let track = R::new(right - 12.0, v.y + 4.0, v.r() - right + 12.0, v.h - 8.0);
         let bar = id((i, "bar"));
         let (hit, _) = self.drag(bar, track);
         if hit.held && self.down {
@@ -222,7 +254,7 @@ impl Ui {
             self.moving = true;
         }
         let w = 4.0 + 3.0 * hit.h;
-        self.g.fill(R::new(v.r() - 3.0 - w, track.y + (track.h - long) * at / max, w, long), w / 2.0, WHITE.a(0.13 + 0.22 * hit.h));
+        self.g.fill(R::new(right - 3.0 - w, track.y + (track.h - long) * at / max, w, long), w / 2.0, WHITE.a((0.18 + 0.22 * hit.h) * self.veil));
     }
 
     pub fn scroll_by(&mut self, i: Id, d: f32) {
@@ -236,6 +268,9 @@ impl Ui {
             if now { (s.pos.x, s.pos.v) = (s.pos.to, 0.0); }
         }
     }
+
+    /// Whether its bar is being dragged, or was let go just now.
+    pub fn pulled(&self, i: Id) -> bool { self.active == id((i, "bar")) }
 
     /// Where it is and how far it can go.
     pub fn scroll_at(&self, i: Id) -> (f32, f32) { self.scrolls.get(&i).map_or((0.0, 0.0), |s| (s.pos.x, s.max)) }
@@ -268,7 +303,8 @@ impl Edit {
 
     pub fn put(&mut self, text: &str) {
         let r = self.range();
-        let clean: String = text.chars().filter(|c| !c.is_control()).collect();
+        let room = 200usize.saturating_sub(self.s.chars().count() - self.s[r.clone()].chars().count()); // nothing here is ever that long
+        let clean: String = text.chars().map(|c| if matches!(c, '\n' | '\t') { ' ' } else { c }).filter(|c| !c.is_control()).take(room).collect();
         self.s.replace_range(r.clone(), &clean);
         self.at = r.start + clean.len();
         self.from = self.at;
@@ -327,7 +363,7 @@ impl Edit {
             ui.active = i;
             let at = self.byte(ui.g.caret_at(&self.s, LONG, st, ui.mouse.0 - r.x + self.scroll));
             self.at = at;
-            if ui.pressed && !ui.keys.iter().any(|k| k.shift) { self.from = at; }
+            if ui.pressed && !ui.shift { self.from = at; }
             ui.focus = i;
         }
         let focused = ui.focus == i;
@@ -340,7 +376,7 @@ impl Edit {
         }
         ui.g.text(&self.s, R::new(r.x - self.scroll, r.y, LONG, r.h), st, c);
         if focused {
-            let on = (ui.time * 1.06).fract() < 0.55 || ui.pressed;
+            let on = (ui.clock * 1.06).fract() < 0.55 || ui.pressed;
             if on { ui.g.fill(R::new(r.x + x - self.scroll - 0.75, r.cy() - st.size * 0.66, 1.6, st.size * 1.32), 0.8, accent); }
         }
         ui.unclip();
